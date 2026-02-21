@@ -58,6 +58,9 @@ class Config:
     # Gemini模型配置
     HAJIMI_CHECK_MODEL = os.getenv("HAJIMI_CHECK_MODEL", "gemini-2.5-flash")
 
+    # Key校验并发上限（用于避免突发请求触发封禁）
+    KEY_VALIDATION_MAX_CONCURRENCY = max(1, int(os.getenv("KEY_VALIDATION_MAX_CONCURRENCY", "1")))
+
     # 文件路径黑名单配置
     FILE_PATH_BLACKLIST_STR = os.getenv("FILE_PATH_BLACKLIST", "readme,docs,doc/,.md,sample,tutorial")
     FILE_PATH_BLACKLIST = [token.strip().lower() for token in FILE_PATH_BLACKLIST_STR.split(',') if token.strip()]
@@ -125,7 +128,7 @@ class Config:
             logger.info(f"✅ GitHub tokens: {len(cls.GITHUB_TOKENS)} configured")
         
         # 检查Gemini Balancer配置
-        if cls.GEMINI_BALANCER_SYNC_ENABLED:
+        if cls.parse_bool(cls.GEMINI_BALANCER_SYNC_ENABLED):
             logger.info(f"✅ Gemini Balancer enabled, URL: {cls.GEMINI_BALANCER_URL}")
             if not cls.GEMINI_BALANCER_AUTH or not cls.GEMINI_BALANCER_URL:
                 logger.warning("⚠️ Gemini Balancer Auth or URL Missing (Balancer功能将被禁用)")
@@ -175,6 +178,7 @@ logger.info(f"DATE_RANGE_DAYS: {Config.DATE_RANGE_DAYS} days")
 logger.info(f"QUERIES_FILE: {Config.QUERIES_FILE}")
 logger.info(f"SCANNED_SHAS_FILE: {Config.SCANNED_SHAS_FILE}")
 logger.info(f"HAJIMI_CHECK_MODEL: {Config.HAJIMI_CHECK_MODEL}")
+logger.info(f"KEY_VALIDATION_MAX_CONCURRENCY: {Config.KEY_VALIDATION_MAX_CONCURRENCY}")
 logger.info(f"FILE_PATH_BLACKLIST: {len(Config.FILE_PATH_BLACKLIST)} items")
 logger.info(f"*" * 30 + " CONFIG END " + "*" * 30)
 

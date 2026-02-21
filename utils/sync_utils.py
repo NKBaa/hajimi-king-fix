@@ -33,7 +33,9 @@ class SyncUtils:
 
         # 创建线程池用于异步执行
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="SyncUtils")
-        self.saving_checkpoint = False
+        self._checkpoint_lock = threading.Lock()
+        self._batch_state_lock = threading.Lock()
+        self._batch_running = False
 
         # 周期性发送控制
         self.batch_interval = 60
@@ -68,13 +70,8 @@ class SyncUtils:
         if not keys:
             return
 
-        # Acquire lock for checkpoint saving
-        while self.saving_checkpoint:
-            logger.info(f"📥 Checkpoint is currently being saved, waiting before adding {len(keys)} key(s) to queues...")
-            time.sleep(0.5)  # Small delay to prevent busy-waiting
-
-        self.saving_checkpoint = True  # Acquire the lock
-        try:
+        # 使用锁保护checkpoint保存
+        with self._checkpoint_lock:
 
             # Gemini Balancer
             if self.balancer_enabled:
@@ -97,8 +94,17 @@ class SyncUtils:
                 logger.info(f"🚫 GPT Load Balancer disabled, skipping {len(keys)} key(s) for GPT load balancer queue")
 
             file_manager.save_checkpoint(checkpoint)
-        finally:
-            self.saving_checkpoint = False  # Release the lock
+
+    def acquire_checkpoint_lock(self, timeout: Optional[float] = None) -> bool:
+        """供主线程安全保存checkpoint时使用。"""
+        if timeout is None:
+            return self._checkpoint_lock.acquire()
+        return self._checkpoint_lock.acquire(timeout=timeout)
+
+    def release_checkpoint_lock(self) -> None:
+        """释放checkpoint锁（仅在已加锁时调用）。"""
+        if self._checkpoint_lock.locked():
+            self._checkpoint_lock.release()
 
     def _send_balancer_worker(self, keys: List[str]) -> str:
         """
@@ -405,7 +411,8 @@ class SyncUtils:
             file_manager.save_keys_send_result(keys, send_result)
             return "json_decode_error"
         except Exception as e:
-            logger.error(f"❌ Failed to send keys to GPT load balancer: {str(e)}", exc_info=True)
+            logger.error(f"❌ Failed to send keys to GPT load balancer: {str(e)}")
+            traceback.print_exc()
             send_result = {key: "exception" for key in keys}
             file_manager.save_keys_send_result(keys, send_result)
             return "exception"
@@ -415,8 +422,17 @@ class SyncUtils:
         if self.shutdown_flag:
             return
 
-        # 启动发送任务
-        self.executor.submit(self._batch_send_worker)
+        # 启动发送任务（避免重叠执行）
+        should_submit = False
+        with self._batch_state_lock:
+            if not self._batch_running:
+                self._batch_running = True
+                should_submit = True
+
+        if should_submit:
+            self.executor.submit(self._batch_send_worker)
+        else:
+            logger.info("⏭️ Previous batch still running, skip this tick")
 
         # 设置下一次发送定时器
         self.batch_timer = threading.Timer(self.batch_interval, self._start_batch_sender)
@@ -425,49 +441,65 @@ class SyncUtils:
 
     def _batch_send_worker(self) -> None:
         """批量发送worker"""
-        while self.saving_checkpoint:
-            logger.info(f"📥 Checkpoint is currently being saving, waiting before batch sending...")
-            time.sleep(0.5)
+        balancer_keys = []
+        gpt_load_keys = []
 
-        self.saving_checkpoint = True
+        acquired = self._checkpoint_lock.acquire(timeout=5)
+        if not acquired:
+            logger.warning("⚠️ Could not acquire checkpoint lock, skipping this batch")
+            return
+
         try:
-            # 加载checkpoint
-            logger.info(f"📥 Starting batch sending, wait_send_balancer length: {len(checkpoint.wait_send_balancer)}, wait_send_gpt_load length: {len(checkpoint.wait_send_gpt_load)}")
-            # 发送gemini balancer队列
-            if checkpoint.wait_send_balancer and self.balancer_enabled:
+            logger.info(
+                f"📥 Starting batch sending, wait_send_balancer length: {len(checkpoint.wait_send_balancer)}, "
+                f"wait_send_gpt_load length: {len(checkpoint.wait_send_gpt_load)}"
+            )
+            if self.balancer_enabled:
                 balancer_keys = list(checkpoint.wait_send_balancer)
-                logger.info(f"🔄 Processing {len(balancer_keys)} key(s) from gemini balancer queue")
-
-                result_code = self._send_balancer_worker(balancer_keys)
-                if result_code == 'ok':
-                    # 清空队列
-                    checkpoint.wait_send_balancer.clear()
-                    logger.info(f"✅ Gemini balancer queue processed successfully, cleared {len(balancer_keys)} key(s)")
-                else:
-                    logger.error(f"❌ Gemini balancer queue processing failed with code: {result_code}")
-
-            # 发送gpt_load队列
-            if checkpoint.wait_send_gpt_load and self.gpt_load_enabled:
+            if self.gpt_load_enabled:
                 gpt_load_keys = list(checkpoint.wait_send_gpt_load)
+        finally:
+            self._checkpoint_lock.release()
+
+        balancer_result = None
+        gpt_load_result = None
+
+        try:
+            if balancer_keys:
+                logger.info(f"🔄 Processing {len(balancer_keys)} key(s) from gemini balancer queue")
+                balancer_result = self._send_balancer_worker(balancer_keys)
+                if balancer_result != 'ok':
+                    logger.error(f"❌ Gemini balancer queue processing failed with code: {balancer_result}")
+
+            if gpt_load_keys:
                 logger.info(f"🔄 Processing {len(gpt_load_keys)} key(s) from GPT load balancer queue")
+                gpt_load_result = self._send_gpt_load_worker(gpt_load_keys)
+                if gpt_load_result != 'ok':
+                    logger.error(f"❌ GPT load balancer queue processing failed with code: {gpt_load_result}")
 
-                result_code = self._send_gpt_load_worker(gpt_load_keys)
+            acquired = self._checkpoint_lock.acquire(timeout=5)
+            if not acquired:
+                logger.warning("⚠️ Could not acquire checkpoint lock for queue cleanup")
+                return
 
-                if result_code == 'ok':
-                    # 清空队列
-                    checkpoint.wait_send_gpt_load.clear()
-                    logger.info(f"✅ GPT load balancer queue processed successfully, cleared {len(gpt_load_keys)} key(s)")
-                else:
-                    logger.error(f"❌ GPT load balancer queue processing failed with code: {result_code}")
+            try:
+                if balancer_keys and balancer_result == 'ok':
+                    checkpoint.wait_send_balancer.difference_update(balancer_keys)
+                    logger.info(f"✅ Gemini balancer queue processed successfully, removed {len(balancer_keys)} key(s)")
 
-            # 保存checkpoint
-            file_manager.save_checkpoint(checkpoint)
+                if gpt_load_keys and gpt_load_result == 'ok':
+                    checkpoint.wait_send_gpt_load.difference_update(gpt_load_keys)
+                    logger.info(f"✅ GPT load balancer queue processed successfully, removed {len(gpt_load_keys)} key(s)")
+
+                file_manager.save_checkpoint(checkpoint)
+            finally:
+                self._checkpoint_lock.release()
         except Exception as e:
             stacktrace = traceback.format_exc()
             logger.error(f"❌ Batch send worker error: {e}\n{stacktrace}")
-            logger.error(f"❌ Batch send worker error: {e}")
         finally:
-            self.saving_checkpoint = False  # Release the lock
+            with self._batch_state_lock:
+                self._batch_running = False
 
     def shutdown(self) -> None:
         """关闭线程池和定时器"""

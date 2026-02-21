@@ -2,9 +2,10 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Union, Any
 
 import google.generativeai as genai
@@ -12,7 +13,10 @@ from google.api_core import exceptions as google_exceptions
 
 from common.Logger import logger
 
-sys.path.append('../')
+# 确保项目根目录在 Python 路径中
+if os.path.dirname(os.path.dirname(os.path.abspath(__file__))) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from common.config import Config
 from utils.github_client import GitHubClient
 from utils.file_manager import file_manager, Checkpoint, checkpoint
@@ -20,6 +24,7 @@ from utils.sync_utils import sync_utils
 
 # 创建GitHub工具实例和文件管理器
 github_utils = GitHubClient.create_instance(Config.GITHUB_TOKENS)
+validation_semaphore = threading.BoundedSemaphore(Config.KEY_VALIDATION_MAX_CONCURRENCY)
 
 # 统计信息
 skip_stats = {
@@ -96,13 +101,15 @@ def should_skip_item(item: Dict[str, Any], checkpoint: Checkpoint) -> tuple[bool
     if checkpoint.last_scan_time:
         try:
             last_scan_dt = datetime.fromisoformat(checkpoint.last_scan_time)
+            if last_scan_dt.tzinfo is None:
+                last_scan_dt = last_scan_dt.replace(tzinfo=timezone.utc)
             repo_pushed_at = item["repository"].get("pushed_at")
             if repo_pushed_at:
-                repo_pushed_dt = datetime.strptime(repo_pushed_at, "%Y-%m-%dT%H:%M:%SZ")
+                repo_pushed_dt = datetime.strptime(repo_pushed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
                 if repo_pushed_dt <= last_scan_dt:
                     skip_stats["time_filter"] += 1
                     return True, "time_filter"
-        except Exception as e:
+        except Exception:
             pass
 
     # 检查SHA是否已扫描
@@ -113,8 +120,8 @@ def should_skip_item(item: Dict[str, Any], checkpoint: Checkpoint) -> tuple[bool
     # 检查仓库年龄
     repo_pushed_at = item["repository"].get("pushed_at")
     if repo_pushed_at:
-        repo_pushed_dt = datetime.strptime(repo_pushed_at, "%Y-%m-%dT%H:%M:%SZ")
-        if repo_pushed_dt < datetime.utcnow() - timedelta(days=Config.DATE_RANGE_DAYS):
+        repo_pushed_dt = datetime.strptime(repo_pushed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        if repo_pushed_dt < datetime.now(timezone.utc) - timedelta(days=Config.DATE_RANGE_DAYS):
             skip_stats["age_filter"] += 1
             return True, "age_filter"
 
@@ -154,8 +161,8 @@ def process_item(item: Dict[str, Any]) -> tuple:
     for key in keys:
         context_index = content.find(key)
         if context_index != -1:
-            snippet = content[context_index:context_index + 45]
-            if "..." in snippet or "YOUR_" in snippet.upper():
+            snippet = content[context_index:context_index + 80]
+            if "..." in snippet or "YOUR_" in snippet.upper() or "example" in snippet.lower() or "xxx" in snippet.lower():
                 continue
         filtered_keys.append(key)
     
@@ -173,10 +180,10 @@ def process_item(item: Dict[str, Any]) -> tuple:
     # 验证每个密钥
     for key in keys:
         validation_result = validate_gemini_key(key)
-        if validation_result and "ok" in validation_result:
+        if validation_result == "ok":
             valid_keys.append(key)
             logger.info(f"✅ VALID: {key}")
-        elif validation_result == "rate_limited":
+        elif validation_result in ("rate_limited", "rate_limited:429"):
             rate_limited_keys.append(key)
             logger.warning(f"⚠️ RATE LIMITED: {key}, check result: {validation_result}")
         else:
@@ -201,7 +208,9 @@ def process_item(item: Dict[str, Any]) -> tuple:
     return len(valid_keys), len(rate_limited_keys)
 
 
-def validate_gemini_key(api_key: str) -> Union[bool, str]:
+def validate_gemini_key(api_key: str) -> str:
+    validation_semaphore.acquire()
+    previous_grpc_proxy = os.environ.get('grpc_proxy')
     try:
         time.sleep(random.uniform(0.5, 1.5))
 
@@ -214,7 +223,11 @@ def validate_gemini_key(api_key: str) -> Union[bool, str]:
         
         # 如果有代理配置，添加到client_options中
         if proxy_config:
-            os.environ['grpc_proxy'] = proxy_config.get('http')
+            grpc_proxy = proxy_config.get('http')
+            if grpc_proxy:
+                os.environ['grpc_proxy'] = grpc_proxy
+        elif 'grpc_proxy' in os.environ:
+            del os.environ['grpc_proxy']
 
         genai.configure(
             api_key=api_key,
@@ -222,11 +235,11 @@ def validate_gemini_key(api_key: str) -> Union[bool, str]:
         )
 
         model = genai.GenerativeModel(Config.HAJIMI_CHECK_MODEL)
-        response = model.generate_content("hi")
+        model.generate_content("hi")
         return "ok"
-    except (google_exceptions.PermissionDenied, google_exceptions.Unauthenticated) as e:
+    except (google_exceptions.PermissionDenied, google_exceptions.Unauthenticated):
         return "not_authorized_key"
-    except google_exceptions.TooManyRequests as e:
+    except google_exceptions.TooManyRequests:
         return "rate_limited"
     except Exception as e:
         if "429" in str(e) or "rate limit" in str(e).lower() or "quota" in str(e).lower():
@@ -235,6 +248,12 @@ def validate_gemini_key(api_key: str) -> Union[bool, str]:
             return "disabled"
         else:
             return f"error:{e.__class__.__name__}"
+    finally:
+        if previous_grpc_proxy is not None:
+            os.environ['grpc_proxy'] = previous_grpc_proxy
+        elif 'grpc_proxy' in os.environ:
+            del os.environ['grpc_proxy']
+        validation_semaphore.release()
 
 
 def print_skip_stats():
@@ -248,6 +267,20 @@ def reset_skip_stats():
     """重置跳过统计"""
     global skip_stats
     skip_stats = {"time_filter": 0, "sha_duplicate": 0, "age_filter": 0, "doc_filter": 0}
+
+
+def save_checkpoint_safely() -> None:
+    """使用sync_utils的锁保护checkpoint写入，避免并发覆盖。"""
+    locked = False
+    try:
+        locked = sync_utils.acquire_checkpoint_lock(timeout=5)
+        if not locked:
+            logger.warning("⚠️ Could not acquire checkpoint lock, skipping checkpoint save")
+            return
+        file_manager.save_checkpoint(checkpoint)
+    finally:
+        if locked:
+            sync_utils.release_checkpoint_lock()
 
 
 def main():
@@ -283,6 +316,7 @@ def main():
     logger.info(f"🔑 GitHub tokens: {len(Config.GITHUB_TOKENS)} configured")
     logger.info(f"🔍 Search queries: {len(search_queries)} loaded")
     logger.info(f"📅 Date filter: {Config.DATE_RANGE_DAYS} days")
+    logger.info(f"🧵 Key validation max concurrency: {Config.KEY_VALIDATION_MAX_CONCURRENCY}")
     if Config.PROXY_LIST:
         logger.info(f"🌐 Proxy: {len(Config.PROXY_LIST)} proxies configured")
 
@@ -306,6 +340,9 @@ def main():
         try:
             loop_count += 1
             logger.info(f"🔄 Loop #{loop_count} - {datetime.now().strftime('%H:%M:%S')}")
+
+            # 每轮重新处理全部query，仅依赖last_scan_time与scanned_shas做增量过滤
+            checkpoint.processed_queries.clear()
 
             query_count = 0
             loop_processed_files = 0
@@ -332,7 +369,7 @@ def main():
                             if item_index % 20 == 0:
                                 logger.info(
                                     f"📈 Progress: {item_index}/{len(items)} | query: {q} | current valid: {query_valid_keys} | current rate limited: {query_rate_limited_keys} | total valid: {total_keys_found} | total rate limited: {total_rate_limited_keys}")
-                                file_manager.save_checkpoint(checkpoint)
+                                save_checkpoint_safely()
                                 file_manager.update_dynamic_filenames()
 
                             # 检查是否应该跳过此item
@@ -373,7 +410,7 @@ def main():
                 query_count += 1
 
                 checkpoint.update_scan_time()
-                file_manager.save_checkpoint(checkpoint)
+                save_checkpoint_safely()
                 file_manager.update_dynamic_filenames()
 
                 if query_count % 5 == 0:
@@ -388,7 +425,7 @@ def main():
         except KeyboardInterrupt:
             logger.info("⛔ Interrupted by user")
             checkpoint.update_scan_time()
-            file_manager.save_checkpoint(checkpoint)
+            save_checkpoint_safely()
             logger.info(f"📊 Final stats - Valid keys: {total_keys_found}, Rate limited: {total_rate_limited_keys}")
             logger.info("🔚 Shutting down sync utils...")
             sync_utils.shutdown()
